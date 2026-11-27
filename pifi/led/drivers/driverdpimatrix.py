@@ -155,22 +155,99 @@ class DpiMatrix:
             self._zero_lat_col_per_bit.append(zero_start + self._zero_clk_pixels)
 
         # Blanking rows: clock zeros into address 0 shift registers before vblank
-        self._blank_data_row = self.scan_rows * self.pwm_bits * 2
+        self._data_end_row = self.scan_rows * self.pwm_bits * 2
+        self._blank_data_row = self._data_end_row
         self._blank_ctrl_row = self._blank_data_row + 1
+
+        # Precompute packed XRGB8888 (<u4) LUTs and scratch buffers for zero-alloc encoding
+        self._addr_u32 = (
+            self._addr_red[self._scan_order].astype('<u4') << np.uint32(16)
+        )[:, None, None]
+        self._clk_u32 = np.uint32(self._CLK_GREEN << 8)
+        self._rebuild_luts()
+        self._top_buf = np.empty((self.scan_rows, self.panel_width, 3), dtype=np.uint8)
+        self._bot_buf = np.empty((self.scan_rows, self.panel_width, 3), dtype=np.uint8)
+        self._acc_buf = np.empty((self.scan_rows, self.panel_width, self.pwm_bits), dtype='<u4')
+        self._tmp_buf = np.empty((self.scan_rows, self.panel_width, self.pwm_bits), dtype='<u4')
+        self._padded_buf = np.zeros((self.panel_height, self.panel_width, 3), dtype=np.uint8)
 
         # Init DRM
         self._init_drm()
         self._set_gpio_alt2()
 
-        # Frame buffer
+        # Frame buffer and zero-copy views for encoding and partial mmap flushing
         self._frame_buf = np.zeros(
             (self.dpi_height, self.dpi_width, 4), dtype=np.uint8
         )
+        self._buf_full = self._frame_buf.reshape(self.dpi_height, self.dpi_width * 4)
+        self._buf_data = self._buf_full[:self._data_end_row:2, :self._data_clk_pixels * 4]
+        self._data_view_u32 = self._buf_data.view('<u4').reshape(
+            self.scan_rows, self.pwm_bits, self.panel_width, 2
+        )
+        self._control_rows_dirty = True
 
         self.clear_screen()
         print(f"DpiMatrix: {width}x{height}, {self.pwm_bits}-bit color, "
               f"DPI {self.dpi_width}x{self.dpi_height}, "
               f"OE weights: {self._oe_per_bit}")
+
+    def _rebuild_luts(self):
+        """Precompute brightness-scaled per-channel XRGB8888 bitplane LUTs."""
+        vals = np.arange(256, dtype=np.uint8)
+        if self._brightness < 100:
+            vals = (vals * (self._brightness / 100.0)).astype(np.uint8)
+        masks = np.array(self._bitmasks, dtype=np.uint8)
+        bits = (vals[:, None] & masks[None, :]) != 0
+
+        # XRGB8888 memory layout [B, G, R, 0] packed into little-endian uint32.
+        # Fold _OE_BLUE into _lut_r1 so OE stays disabled across all data rows.
+        base = np.uint32(self._OE_BLUE)
+        self._lut_r1 = np.where(bits, base | np.uint32(self._R1_BLUE), base).astype('<u4', copy=False)
+        self._lut_b1 = np.where(bits, np.uint32(self._B1_BLUE), np.uint32(0)).astype('<u4', copy=False)
+        self._lut_g1 = np.where(bits, np.uint32(self._G1_GREEN << 8), np.uint32(0)).astype('<u4', copy=False)
+        self._lut_r2 = np.where(bits, np.uint32(self._R2_GREEN << 8), np.uint32(0)).astype('<u4', copy=False)
+        self._lut_g2 = np.where(bits, np.uint32(self._G2_GREEN << 8), np.uint32(0)).astype('<u4', copy=False)
+        self._lut_b2 = np.where(bits, np.uint32(self._B2_RED << 16), np.uint32(0)).astype('<u4', copy=False)
+
+    def _init_control_rows(self):
+        """Populate static control rows (settle + latch + OE + zero-clock + zero-latch).
+
+        Control rows are independent of image data and only need to be written once
+        after initialization or clear_screen().
+        """
+        buf = self._frame_buf
+        addr = self._addr_red[self._scan_order]
+        ar = addr[:, None]
+        s = self._settle_pixels
+
+        for bit in range(self.pwm_bits):
+            cr = self._ctrl_rows_per_bit[bit]
+            oe_cols = self._oe_cols_per_bit[bit]
+            zero_even = self._zero_even_cols_per_bit[bit]
+            zero_lat = self._zero_lat_col_per_bit[bit]
+
+            # Default: OE disabled, address set, all other signals low
+            buf[cr, :, 0] = self._OE_BLUE
+            buf[cr, :, 1] = 0
+            buf[cr, :, 2] = ar
+            buf[cr, :, 3] = 0
+
+            # Pixels 2-3: LAT pulse to latch real data
+            buf[cr, s, 2] = addr | self._LAT_RED   # LAT high
+            buf[cr, s + 1, 2] = addr               # LAT low
+
+            # OE active for weighted duration (displays real data)
+            buf[cr[:, None], oe_cols, 0] = 0
+
+            # Clock zeros into shift register (OE disabled, CLK toggle, no data)
+            buf[cr[:, None], zero_even, 1] = self._CLK_GREEN
+
+            # Latch zeros — clears output register before hblank
+            buf[cr, zero_lat, 2] = addr | self._LAT_RED
+            buf[cr, zero_lat + 1, 2] = addr
+
+            # Last pixel: ensure OE disabled (held during hblank)
+            buf[cr, self.dpi_width - 1, 0] = self._OE_BLUE
 
     def _compute_oe_weights(self):
         total_weight = (1 << self.pwm_bits) - 1
@@ -248,6 +325,12 @@ class DpiMatrix:
             self._fb.fd(0), self._fb_size,
             mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
         )
+        # Zero-copy 2D byte views into the DRM mmap framebuffer
+        self._mmap_rows = np.frombuffer(
+            self._mmap, dtype=np.uint8, count=self.dpi_height * self._stride
+        ).reshape(self.dpi_height, self._stride)
+        self._mmap_full = self._mmap_rows[:, :self.dpi_width * 4]
+        self._mmap_data = self._mmap_rows[:self._data_end_row:2, :self._data_clk_pixels * 4]
         self._crtc.set_mode(self._connector, self._fb, mode)
         time.sleep(0.3)
 
@@ -255,119 +338,78 @@ class DpiMatrix:
         os.system("for pin in $(seq 4 27); do pinctrl set $pin a2; done")
 
     def display_frame(self, frame):
-        if hasattr(frame, 'shape'):
-            print(f"[DPI] frame shape={frame.shape}, dtype={frame.dtype}, "
-              f"min={frame.min()}, max={frame.max()}")
+        if isinstance(frame, np.ndarray) and frame.dtype == np.uint8:
+            img = frame
+        elif hasattr(frame, 'astype'):
+            img = frame.astype(np.uint8, copy=False)
         else:
-            print(f"[DPI] frame type={type(frame)}")
+            img = np.asarray(frame, dtype=np.uint8)
 
-        if hasattr(frame, 'astype'):
-            img = frame.astype(np.uint8)
-        else:
-            img = np.array(frame, dtype=np.uint8)
-
-        # Handle size mismatch
+        # Handle size mismatch (fast-path skips copies for matching dimensions)
         h, w = img.shape[:2]
-        if h > self.panel_height:
-            img = img[:self.panel_height]
-        if w > self.panel_width:
-            img = img[:, :self.panel_width]
-        if h < self.panel_height or w < self.panel_width:
-            padded = np.zeros(
-                (self.panel_height, self.panel_width, 3), dtype=np.uint8
-            )
-            padded[:img.shape[0], :img.shape[1]] = img
-            img = padded
-
-        if self._brightness < 100:
-            img = (img * (self._brightness / 100.0)).astype(np.uint8)
+        if h != self.panel_height or w != self.panel_width:
+            if h > self.panel_height:
+                img = img[:self.panel_height]
+            if w > self.panel_width:
+                img = img[:, :self.panel_width]
+            if h < self.panel_height or w < self.panel_width:
+                padded = self._padded_buf
+                padded.fill(0)
+                padded[:img.shape[0], :img.shape[1]] = img
+                img = padded
 
         self._encode_image(img)
-        self._flush_frame()
+        if self._control_rows_dirty:
+            self._init_control_rows()
+            self._control_rows_dirty = False
+            self._flush_frame()
+        else:
+            self._flush_data()
 
     def _encode_image(self, img):
-        buf = self._frame_buf
-        order = self._scan_order
-        addr = self._addr_red[order]           # (16,) reordered addresses
-        top = img[order]                       # (16, 64, 3) reordered top rows
-        bot = img[order + self.scan_rows]      # (16, 64, 3) reordered bottom rows
-        even = self._even_cols         # (64,)
-        odd = self._odd_cols           # (64,)
+        scan_rows = self.scan_rows
+        top = self._top_buf
+        bot = self._bot_buf
+        # Reorder rows to match self._scan_order = [1, 2, ..., scan_rows - 1, 0]
+        top[:-1] = img[1:scan_rows]
+        top[-1] = img[0]
+        bot[:-1] = img[scan_rows + 1:scan_rows * 2]
+        bot[-1] = img[scan_rows]
 
-        for bit in range(self.pwm_bits):
-            bitmask = self._bitmasks[bit]
-            dr = self._data_rows_per_bit[bit]   # (16,) data row indices
-            cr = self._ctrl_rows_per_bit[bit]   # (16,) control row indices
-            oe_cols = self._oe_cols_per_bit[bit]
-            zero_even = self._zero_even_cols_per_bit[bit]
-            zero_odd = self._zero_odd_cols_per_bit[bit]
-            zero_lat = self._zero_lat_col_per_bit[bit]
+        acc = self._acc_buf
+        tmp = self._tmp_buf
+        np.take(self._lut_r1, top[:, :, 0], axis=0, out=acc)
+        np.take(self._lut_b1, top[:, :, 2], axis=0, out=tmp)
+        np.bitwise_or(acc, tmp, out=acc)
+        np.take(self._lut_g1, top[:, :, 1], axis=0, out=tmp)
+        np.bitwise_or(acc, tmp, out=acc)
+        np.take(self._lut_r2, bot[:, :, 0], axis=0, out=tmp)
+        np.bitwise_or(acc, tmp, out=acc)
+        np.take(self._lut_g2, bot[:, :, 1], axis=0, out=tmp)
+        np.bitwise_or(acc, tmp, out=acc)
+        np.take(self._lut_b2, bot[:, :, 2], axis=0, out=tmp)
+        np.bitwise_or(acc, tmp, out=acc)
+        np.bitwise_or(acc, self._addr_u32, out=acc)
 
-            # Test which pixels have this bit set -> uint8 0/1, shape (16, 64)
-            top_r = ((top[:, :, 0] & bitmask) != 0).astype(np.uint8)
-            top_g = ((top[:, :, 1] & bitmask) != 0).astype(np.uint8)
-            top_b = ((top[:, :, 2] & bitmask) != 0).astype(np.uint8)
-            bot_r = ((bot[:, :, 0] & bitmask) != 0).astype(np.uint8)
-            bot_g = ((bot[:, :, 1] & bitmask) != 0).astype(np.uint8)
-            bot_b = ((bot[:, :, 2] & bitmask) != 0).astype(np.uint8)
-
-            # Map to GPIO bit positions in each DPI byte — (16, 64) uint8
-            blue_d = top_r * self._R1_BLUE | top_b * self._B1_BLUE
-            green_d = top_g * self._G1_GREEN | bot_r * self._R2_GREEN | bot_g * self._G2_GREEN
-            red_d = bot_b * self._B2_RED
-
-            # === DATA ROWS: first 128 px clock real data, rest is padding ===
-            ar = addr[:, None]  # (16, 1) for broadcasting
-
-            buf[dr[:, None], even, 0] = self._OE_BLUE | blue_d
-            buf[dr[:, None], even, 1] = self._CLK_GREEN | green_d
-            buf[dr[:, None], even, 2] = ar | red_d
-
-            buf[dr[:, None], odd, 0] = self._OE_BLUE | blue_d
-            buf[dr[:, None], odd, 1] = green_d
-            buf[dr[:, None], odd, 2] = ar | red_d
-
-            # === CONTROL ROWS: settle + latch + OE + zero-clock + zero-latch ===
-            # Default: OE disabled, address set, all other signals low
-            buf[cr, :, 0] = self._OE_BLUE
-            buf[cr, :, 1] = 0
-            buf[cr, :, 2] = ar
-            buf[cr, :, 3] = 0
-
-            # Pixels 0-1: address settling (address set, LAT low, OE disabled)
-            # — lets address lines stabilize after hblank before LAT fires
-
-            # Pixels 2-3: LAT pulse to latch real data
-            s = self._settle_pixels
-            buf[cr, s, 2] = addr | self._LAT_RED   # LAT high
-            buf[cr, s + 1, 2] = addr                 # LAT low
-
-            # OE active for weighted duration (displays real data)
-            buf[cr[:, None], oe_cols, 0] = 0
-
-            # Clock zeros into shift register (OE disabled, CLK toggle, no data)
-            buf[cr[:, None], zero_even, 1] = self._CLK_GREEN
-
-            # Latch zeros — clears output register before hblank
-            buf[cr, zero_lat, 2] = addr | self._LAT_RED
-            buf[cr, zero_lat + 1, 2] = addr
-
-            # Last pixel: ensure OE disabled (held during hblank)
-            buf[cr, self.dpi_width - 1, 0] = self._OE_BLUE
+        # Write odd (CLK low) and even (CLK high) XRGB8888 pixels via zero-copy view
+        at = acc.transpose(0, 2, 1)
+        dv = self._data_view_u32
+        dv[:, :, :, 1] = at
+        np.bitwise_or(at, self._clk_u32, out=dv[:, :, :, 0])
 
     def _flush_frame(self):
-        flat = self._frame_buf.tobytes()
-        if self._stride == self.dpi_width * 4:
-            self._mmap[0:len(flat)] = flat
-        else:
-            src_stride = self.dpi_width * 4
-            for y in range(self.dpi_height):
-                so = y * src_stride
-                do = y * self._stride
-                self._mmap[do:do + src_stride] = flat[so:so + src_stride]
+        if self._mmap_full is not None:
+            self._mmap_full[:] = self._buf_full
+
+    def _flush_data(self):
+        if self._mmap_data is not None:
+            self._mmap_data[:] = self._buf_data
 
     def set_brightness(self, brightness):
-        self._brightness = max(1, min(100, brightness))
+        new_brightness = max(1, min(100, brightness))
+        if new_brightness != self._brightness:
+            self._brightness = new_brightness
+            self._rebuild_luts()
 
     def clear_screen(self):
         self._frame_buf[:, :, 0] = self._OE_BLUE
@@ -375,7 +417,16 @@ class DpiMatrix:
         self._frame_buf[:, :, 2] = 0
         self._frame_buf[:, :, 3] = 0
         self._init_blanking_rows()
+        self._control_rows_dirty = True
         self._flush_frame()
+
+    def close(self):
+        """Release mmap views and close the framebuffer mapping."""
+        self._mmap_data = None
+        self._mmap_full = None
+        self._mmap_rows = None
+        if self._mmap is not None and not self._mmap.closed:
+            self._mmap.close()
 
     @property
     def brightness(self):
